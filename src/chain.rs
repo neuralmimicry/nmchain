@@ -2,8 +2,8 @@ use crate::config::Settings;
 use crate::model::{
     AccountRef, AccountScope, AccountSnapshot, AccountState, Block, ChainEvent, ChainStatus,
     GenesisEvent, IdentityState, IdentityUpsertRequest, LedgerEntry, LoginObservedRequest,
-    PaymentCaptureRequest, SubmitResult, TokenEntryType, TokenMutationRequest, TxEnvelope,
-    now_rfc3339,
+    PaymentCaptureRequest, SubmitResult, TokenEntryType, TokenMutationRequest,
+    TokenTransferRequest, TxEnvelope, now_rfc3339,
 };
 use anyhow::{Context, bail};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -11,7 +11,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -36,11 +36,59 @@ struct BlockHeaderToSign<'a> {
     validator_public_key: &'a str,
 }
 
+/// Business-rule refusals that callers must be able to tell apart from bad
+/// input. The HTTP layer maps both to `409 Conflict`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LedgerError {
+    /// The caller already used this request id for a *different* operation
+    /// (another account, entry type, amount or event kind). The original
+    /// entry is left untouched and nothing is written.
+    RequestIdConflict { request_id: String },
+    /// An atomic transfer asked for more than the sender has available.
+    InsufficientTokens { requested: i64, available: i64 },
+}
+
+impl std::fmt::Display for LedgerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RequestIdConflict { request_id } => write!(
+                f,
+                "request_id '{request_id}' was already used for a different operation"
+            ),
+            Self::InsufficientTokens {
+                requested,
+                available,
+            } => write!(
+                f,
+                "insufficient tokens: requested {requested}, available {available}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LedgerError {}
+
+impl LedgerError {
+    /// Stable machine-readable code for API responses.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RequestIdConflict { .. } => "request_id_conflict",
+            Self::InsufficientTokens { .. } => "insufficient_tokens",
+        }
+    }
+}
+
+/// SHA-256 over the canonical form of an operation; see [`request_fingerprint`].
+type RequestFingerprint = [u8; 32];
+
 #[derive(Clone, Debug, Default)]
 struct Projection {
     accounts: BTreeMap<AccountRef, AccountState>,
     ledger: HashMap<String, Vec<LedgerEntry>>,
-    processed_requests: HashSet<String>,
+    /// `actor_app:request_id` -> fingerprint of the operation that consumed
+    /// it. Rebuilt on replay from the sealed events, so it never needs to be
+    /// persisted separately and old chains gain conflict detection for free.
+    processed_requests: HashMap<String, RequestFingerprint>,
 }
 
 pub struct ChainRuntime {
@@ -129,7 +177,7 @@ impl ChainRuntime {
             user_id: account.id.clone(),
             ..request
         });
-        self.submit(actor_app, event, Some(account))
+        self.submit(actor_app, event, Some(account), None)
     }
 
     pub fn submit_login(
@@ -143,7 +191,7 @@ impl ChainRuntime {
             system: request.system.trim().to_string(),
             ..request
         });
-        self.submit(actor_app, event, Some(account))
+        self.submit(actor_app, event, Some(account), None)
     }
 
     pub fn submit_payment(
@@ -159,7 +207,7 @@ impl ChainRuntime {
             user_id: account.id.clone(),
             ..request
         });
-        self.submit(actor_app, event, Some(account))
+        self.submit(actor_app, event, Some(account), None)
     }
 
     pub fn submit_token(
@@ -175,35 +223,108 @@ impl ChainRuntime {
             account_id: account.id.clone(),
             ..request
         });
-        self.submit(actor_app, event, Some(account))
+        self.submit(actor_app, event, Some(account), None)
     }
 
+    /// Atomically moves tokens between two accounts in one sealed transaction.
+    ///
+    /// Unlike a `transfer_out` + `transfer_in` pair, there is no window in
+    /// which the sender is debited but the recipient is not, and a shortfall
+    /// writes nothing: the call fails with [`LedgerError::InsufficientTokens`].
+    pub fn submit_transfer(
+        &mut self,
+        actor_app: &str,
+        request: TokenTransferRequest,
+    ) -> anyhow::Result<SubmitResult> {
+        let request_id = request
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        let Some(request_id) = request_id else {
+            bail!("request_id is required for transfers")
+        };
+        let from = AccountRef::new(
+            request.from_scope,
+            normalize_account_id(&request.from_account_id)?,
+        );
+        let to = AccountRef::new(
+            request.to_scope,
+            normalize_account_id(&request.to_account_id)?,
+        );
+        if request.tokens <= 0 {
+            bail!("tokens must be positive")
+        }
+        if from == to {
+            bail!("transfer sender and recipient must differ")
+        }
+        let event = ChainEvent::TokenTransfer(TokenTransferRequest {
+            request_id: Some(request_id),
+            from_account_id: from.id.clone(),
+            to_account_id: to.id.clone(),
+            ..request
+        });
+        self.submit(actor_app, event, Some(from), Some(to))
+    }
+
+    /// The ledger entry this caller recorded on `account` under `request_id`.
+    fn recorded_entry(
+        &self,
+        account: &AccountRef,
+        actor_app: &str,
+        request_id: Option<&str>,
+    ) -> Option<LedgerEntry> {
+        self.projection
+            .ledger
+            .get(&account.key())
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| {
+                        entry.actor_app == actor_app && entry.request_id.as_deref() == request_id
+                    })
+                    .cloned()
+            })
+    }
+
+    /// Seals one event into a new block, or replays the original outcome.
+    ///
+    /// Idempotency is keyed on `actor_app:request_id` **and** bound to the
+    /// whole operation: a repeat with the same fingerprint returns the
+    /// original entry with `duplicate: true`, while a repeat that differs in
+    /// account, kind, entry type, amount or ledger-affecting metadata fails
+    /// with [`LedgerError::RequestIdConflict`] instead of silently returning
+    /// someone else's entry.
     fn submit(
         &mut self,
         actor_app: &str,
         event: ChainEvent,
         primary_account: Option<AccountRef>,
+        counterparty_account: Option<AccountRef>,
     ) -> anyhow::Result<SubmitResult> {
         let request_key = request_key_for(actor_app, event_request_id(&event));
         if let Some(request_key) = request_key {
-            if self.projection.processed_requests.contains(&request_key) {
+            if let Some(recorded) = self.projection.processed_requests.get(&request_key) {
+                if *recorded != request_fingerprint(&event)? {
+                    return Err(LedgerError::RequestIdConflict {
+                        request_id: event_request_id(&event).unwrap_or_default().to_string(),
+                    }
+                    .into());
+                }
                 // Retry callers need the original outcome, including shortfall,
                 // before deciding whether an external settlement may proceed.
-                let entry = primary_account.as_ref().and_then(|account| {
-                    self.projection
-                        .ledger
-                        .get(&account.key())
-                        .and_then(|entries| {
-                            entries
-                                .iter()
-                                .find(|entry| {
-                                    entry.actor_app == actor_app
-                                        && entry.request_id.as_deref() == event_request_id(&event)
-                                })
-                                .cloned()
-                        })
-                });
+                let request_id = event_request_id(&event);
+                let entry = primary_account
+                    .as_ref()
+                    .and_then(|account| self.recorded_entry(account, actor_app, request_id));
+                let counterparty_entry = counterparty_account
+                    .as_ref()
+                    .and_then(|account| self.recorded_entry(account, actor_app, request_id));
                 let snapshot = primary_account
+                    .as_ref()
+                    .map(|account| self.account_snapshot(account));
+                let counterparty_snapshot = counterparty_account
                     .as_ref()
                     .map(|account| self.account_snapshot(account));
                 return Ok(SubmitResult {
@@ -218,6 +339,8 @@ impl ChainRuntime {
                         .unwrap_or_else(|| "GENESIS".to_string()),
                     snapshot,
                     entry,
+                    counterparty_snapshot,
+                    counterparty_entry,
                 });
             }
         }
@@ -254,6 +377,8 @@ impl ChainRuntime {
             head_hash: block.hash,
             snapshot: apply.snapshot,
             entry: apply.entry,
+            counterparty_snapshot: apply.counterparty_snapshot,
+            counterparty_entry: apply.counterparty_entry,
         })
     }
 
@@ -371,6 +496,8 @@ struct AppliedEvent {
     projected: Projection,
     snapshot: Option<AccountSnapshot>,
     entry: Option<LedgerEntry>,
+    counterparty_snapshot: Option<AccountSnapshot>,
+    counterparty_entry: Option<LedgerEntry>,
 }
 
 fn apply_event(
@@ -382,13 +509,15 @@ fn apply_event(
     let mut next = projection.clone();
     let request_key = request_key_for(&tx.actor_app, tx.request_id.as_deref());
     if let Some(request_key) = request_key.as_ref() {
-        if next.processed_requests.contains(request_key) {
+        if next.processed_requests.contains_key(request_key) {
             bail!("request_id '{}' already processed", request_key);
         }
     }
 
     let mut snapshot = None;
     let mut entry = None;
+    let mut counterparty_snapshot = None;
+    let mut counterparty_entry = None;
     match &tx.event {
         ChainEvent::Genesis(_) => {}
         ChainEvent::IdentityUpsert(event) => {
@@ -491,17 +620,197 @@ fn apply_event(
             snapshot = Some(snapshot_from_state(next.accounts.get(&account), &account));
             entry = Some(record);
         }
+        ChainEvent::TokenTransfer(event) => {
+            let from = AccountRef::new(
+                event.from_scope,
+                normalize_account_id(&event.from_account_id)?,
+            );
+            let to = AccountRef::new(event.to_scope, normalize_account_id(&event.to_account_id)?);
+            if event.tokens <= 0 {
+                bail!("tokens must be positive");
+            }
+            if from == to {
+                bail!("transfer sender and recipient must differ");
+            }
+            let tokens = event.tokens;
+            let sender = next
+                .accounts
+                .entry(from.clone())
+                .or_insert_with(|| AccountState::new(&from));
+            let available = (sender.paid_balance + sender.free_balance - sender.reserved).max(0);
+            if tokens > available {
+                // All or nothing: on submit this aborts before a block is
+                // sealed; on replay it can only mean the chain was altered.
+                return Err(LedgerError::InsufficientTokens {
+                    requested: tokens,
+                    available,
+                }
+                .into());
+            }
+            let mut sender_meta = ensure_object(&event.meta);
+            sender_meta.insert("transfer".to_string(), Value::Bool(true));
+            sender_meta.insert(
+                "counterparty_scope".to_string(),
+                Value::from(to.scope.to_string()),
+            );
+            sender_meta.insert(
+                "counterparty_account_id".to_string(),
+                Value::from(to.id.clone()),
+            );
+            let sender_record = apply_token_transition(
+                sender,
+                &from,
+                tx,
+                block_index,
+                block_hash,
+                TokenEntryType::TransferOut,
+                -tokens,
+                Value::Object(sender_meta),
+            );
+            let free_used = as_i64(sender_record.meta.get("free_used")).unwrap_or(0);
+            let paid_used = as_i64(sender_record.meta.get("paid_used")).unwrap_or(0);
+            if free_used + paid_used != tokens {
+                bail!("transfer debit did not cover the full amount");
+            }
+            let mut recipient_meta = ensure_object(&event.meta);
+            recipient_meta.insert("transfer".to_string(), Value::Bool(true));
+            recipient_meta.insert(
+                "counterparty_scope".to_string(),
+                Value::from(from.scope.to_string()),
+            );
+            recipient_meta.insert(
+                "counterparty_account_id".to_string(),
+                Value::from(from.id.clone()),
+            );
+            recipient_meta.insert("free_tokens".to_string(), Value::from(free_used));
+            recipient_meta.insert("paid_tokens".to_string(), Value::from(paid_used));
+            let recipient = next
+                .accounts
+                .entry(to.clone())
+                .or_insert_with(|| AccountState::new(&to));
+            let recipient_record = apply_token_transition(
+                recipient,
+                &to,
+                tx,
+                block_index,
+                block_hash,
+                TokenEntryType::TransferIn,
+                tokens,
+                Value::Object(recipient_meta),
+            );
+            next.ledger
+                .entry(from.key())
+                .or_default()
+                .push(sender_record.clone());
+            next.ledger
+                .entry(to.key())
+                .or_default()
+                .push(recipient_record.clone());
+            snapshot = Some(snapshot_from_state(next.accounts.get(&from), &from));
+            entry = Some(sender_record);
+            counterparty_snapshot = Some(snapshot_from_state(next.accounts.get(&to), &to));
+            counterparty_entry = Some(recipient_record);
+        }
     }
 
     if let Some(request_key) = request_key {
-        next.processed_requests.insert(request_key);
+        next.processed_requests
+            .insert(request_key, request_fingerprint(&tx.event)?);
     }
 
     Ok(AppliedEvent {
         projected: next,
         snapshot,
         entry,
+        counterparty_snapshot,
+        counterparty_entry,
     })
+}
+
+/// Metadata keys that change what a token mutation does to balances or
+/// reservations. They join the fingerprint; free-form notes do not, so a
+/// retry that only rewords a note is still recognised as the same operation.
+const FINGERPRINT_META_KEYS: &[&str] = &[
+    "capacity",
+    "capacity_ts",
+    "free_tokens",
+    "free_used",
+    "job_id",
+    "paid_tokens",
+    "paid_used",
+    "require_full_amount",
+    "reservation_id",
+    "reserved",
+    "target_balance",
+    "target_free_balance",
+    "target_paid_balance",
+    "tokens",
+];
+
+/// Canonical digest of everything that defines an operation's ledger effect.
+///
+/// Two submissions under the same `actor_app:request_id` are the same
+/// operation only if their fingerprints match, which binds a request id to
+/// one account, one event kind, one entry type and one amount (IDPAY-G01).
+fn request_fingerprint(event: &ChainEvent) -> anyhow::Result<RequestFingerprint> {
+    let canonical = match event {
+        ChainEvent::Genesis(_) => json!({ "event": "genesis" }),
+        ChainEvent::IdentityUpsert(event) => json!({
+            "event": "identity_upsert",
+            "user_id": event.user_id.trim(),
+            "role": event.role,
+            "email": event.email,
+            "provider": event.provider,
+            "subject": event.subject,
+        }),
+        ChainEvent::LoginObserved(event) => json!({
+            "event": "login_observed",
+            "user_id": event.user_id.trim(),
+            "system": event.system.trim(),
+            "auth_mode": event.auth_mode,
+            "session_id": event.session_id,
+            "remote_addr": event.remote_addr,
+        }),
+        ChainEvent::PaymentCaptured(event) => json!({
+            "event": "payment_captured",
+            "user_id": event.user_id.trim(),
+            "tokens": event.tokens,
+            "amount_minor": event.amount_minor,
+            "currency": event.currency,
+            "provider": event.provider,
+            "payment_id": event.payment_id,
+            "checkout_flow": event.checkout_flow,
+        }),
+        ChainEvent::TokenMutation(event) => {
+            let meta = event.meta.as_object();
+            let semantic = FINGERPRINT_META_KEYS
+                .iter()
+                .filter_map(|key| {
+                    meta.and_then(|map| map.get(*key))
+                        .map(|value| ((*key).to_string(), value.clone()))
+                })
+                .collect::<BTreeMap<_, _>>();
+            json!({
+                "event": "token_mutation",
+                "account_scope": event.account_scope,
+                "account_id": event.account_id.trim(),
+                "entry_type": event.entry_type,
+                "delta": event.delta,
+                "meta": semantic,
+            })
+        }
+        ChainEvent::TokenTransfer(event) => json!({
+            "event": "token_transfer",
+            "from_scope": event.from_scope,
+            "from_account_id": event.from_account_id.trim(),
+            "to_scope": event.to_scope,
+            "to_account_id": event.to_account_id.trim(),
+            "tokens": event.tokens,
+        }),
+    };
+    let bytes =
+        serde_json::to_vec(&canonical).context("failed to serialize request fingerprint")?;
+    Ok(Sha256::digest(bytes).into())
 }
 
 fn update_identity(
@@ -1147,6 +1456,7 @@ fn event_request_id(event: &ChainEvent) -> Option<&str> {
         ChainEvent::LoginObserved(event) => event.request_id.as_deref(),
         ChainEvent::PaymentCaptured(event) => event.request_id.as_deref(),
         ChainEvent::TokenMutation(event) => event.request_id.as_deref(),
+        ChainEvent::TokenTransfer(event) => event.request_id.as_deref(),
     }
 }
 
@@ -1668,5 +1978,433 @@ mod tests {
         assert_eq!(identity.groups, vec!["admin".to_string()]);
         assert_eq!(identity.team_count, 1);
         assert_eq!(identity.active_team, Some(json!({"team_id": "team-root"})));
+    }
+
+    fn token(
+        id: &str,
+        account: &str,
+        kind: TokenEntryType,
+        delta: i64,
+        meta: Value,
+    ) -> TokenMutationRequest {
+        TokenMutationRequest {
+            request_id: Some(id.to_string()),
+            account_scope: AccountScope::User,
+            account_id: account.to_string(),
+            entry_type: kind,
+            delta,
+            meta,
+        }
+    }
+
+    fn transfer(id: &str, from: &str, to: &str, tokens: i64) -> TokenTransferRequest {
+        TokenTransferRequest {
+            request_id: Some(id.to_string()),
+            from_scope: AccountScope::User,
+            from_account_id: from.to_string(),
+            to_scope: AccountScope::User,
+            to_account_id: to.to_string(),
+            tokens,
+            meta: json!({"from_user": from, "to_user": to}),
+        }
+    }
+
+    fn ledger_error(err: anyhow::Error) -> LedgerError {
+        err.downcast::<LedgerError>()
+            .expect("expected a LedgerError")
+    }
+
+    fn user(id: &str) -> AccountRef {
+        AccountRef::new(AccountScope::User, id)
+    }
+
+    /// IDPAY-G01: a caller pre-claims the id of a later job debit with a
+    /// 1-token debit. The real debit must be refused, not deduplicated into
+    /// the attacker's entry.
+    #[test]
+    fn reused_request_id_for_a_different_amount_is_a_conflict() {
+        let mut runtime = ChainRuntime::load(temp_settings()).unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token("topup", "alice", TokenEntryType::Topup, 100, json!({})),
+            )
+            .unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token(
+                    "job-debit:job-1:user",
+                    "alice",
+                    TokenEntryType::Debit,
+                    -1,
+                    json!({}),
+                ),
+            )
+            .unwrap();
+        let height = runtime.status().height;
+
+        let err = runtime
+            .submit_token(
+                "billing",
+                token(
+                    "job-debit:job-1:user",
+                    "alice",
+                    TokenEntryType::Debit,
+                    -90,
+                    json!({"job_id": "job-1"}),
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(
+            ledger_error(err),
+            LedgerError::RequestIdConflict {
+                request_id: "job-debit:job-1:user".to_string()
+            }
+        );
+        assert_eq!(
+            runtime.status().height,
+            height,
+            "a conflict must not seal a block"
+        );
+        assert_eq!(runtime.account_snapshot(&user("alice")).balance, 99);
+    }
+
+    /// IDPAY-G01: the refund clawback id must not be satisfiable by a debit
+    /// of free tokens, nor by any entry on another account.
+    #[test]
+    fn reused_request_id_across_entry_types_or_accounts_is_a_conflict() {
+        let mut runtime = ChainRuntime::load(temp_settings()).unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token("grant", "alice", TokenEntryType::Grant, 50, json!({})),
+            )
+            .unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token(
+                    "cardstream-refund-debit:r1",
+                    "alice",
+                    TokenEntryType::Debit,
+                    -10,
+                    json!({}),
+                ),
+            )
+            .unwrap();
+        let clawback = runtime.submit_token(
+            "billing",
+            token(
+                "cardstream-refund-debit:r1",
+                "alice",
+                TokenEntryType::Cashout,
+                -10,
+                json!({"require_full_amount": true}),
+            ),
+        );
+        assert!(matches!(
+            ledger_error(clawback.unwrap_err()),
+            LedgerError::RequestIdConflict { .. }
+        ));
+        let other_account = runtime.submit_token(
+            "billing",
+            token(
+                "cardstream-refund-debit:r1",
+                "bob",
+                TokenEntryType::Debit,
+                -10,
+                json!({}),
+            ),
+        );
+        assert!(matches!(
+            ledger_error(other_account.unwrap_err()),
+            LedgerError::RequestIdConflict { .. }
+        ));
+        let other_kind = runtime.submit_payment(
+            "billing",
+            PaymentCaptureRequest {
+                request_id: Some("cardstream-refund-debit:r1".to_string()),
+                user_id: "alice".to_string(),
+                tokens: 10,
+                amount_minor: None,
+                currency: None,
+                provider: None,
+                payment_id: None,
+                checkout_flow: None,
+                meta: json!({}),
+            },
+        );
+        assert!(matches!(
+            ledger_error(other_kind.unwrap_err()),
+            LedgerError::RequestIdConflict { .. }
+        ));
+    }
+
+    /// A genuine retry still replays the original outcome, even when a
+    /// free-form note differs, and conflicts are detected after a restart
+    /// because fingerprints are rebuilt from the sealed events.
+    #[test]
+    fn identical_retry_is_a_duplicate_and_conflicts_survive_reload() {
+        let settings = temp_settings();
+        let mut runtime = ChainRuntime::load(settings.clone()).unwrap();
+        runtime
+            .submit_token(
+                "refiner",
+                token("topup", "alice", TokenEntryType::Topup, 40, json!({})),
+            )
+            .unwrap();
+        runtime
+            .submit_token(
+                "refiner",
+                token(
+                    "job-debit:j:user",
+                    "alice",
+                    TokenEntryType::Debit,
+                    -15,
+                    json!({"job_id": "j", "note": "first"}),
+                ),
+            )
+            .unwrap();
+        let retry = runtime
+            .submit_token(
+                "refiner",
+                token(
+                    "job-debit:j:user",
+                    "alice",
+                    TokenEntryType::Debit,
+                    -15,
+                    json!({"job_id": "j", "note": "retry"}),
+                ),
+            )
+            .unwrap();
+        assert!(retry.duplicate);
+        assert_eq!(retry.entry.unwrap().delta, -15);
+        drop(runtime);
+
+        let mut restored = ChainRuntime::load(settings).unwrap();
+        let conflict = restored.submit_token(
+            "refiner",
+            token(
+                "job-debit:j:user",
+                "alice",
+                TokenEntryType::Debit,
+                -1,
+                json!({"job_id": "j"}),
+            ),
+        );
+        assert!(matches!(
+            ledger_error(conflict.unwrap_err()),
+            LedgerError::RequestIdConflict { .. }
+        ));
+        // The same id under a different actor is a different namespace.
+        let other_actor = restored
+            .submit_token(
+                "billing",
+                token(
+                    "job-debit:j:user",
+                    "alice",
+                    TokenEntryType::Debit,
+                    -1,
+                    json!({}),
+                ),
+            )
+            .unwrap();
+        assert!(!other_actor.duplicate);
+        assert_eq!(restored.account_snapshot(&user("alice")).balance, 24);
+    }
+
+    /// IDPAY-G04: the legacy two-leg transfer reused one request id for both
+    /// legs, so the credit was swallowed as a duplicate. It is now refused,
+    /// which lets the caller roll back instead of reporting success.
+    #[test]
+    fn legacy_transfer_credit_with_the_debit_id_is_refused_not_swallowed() {
+        let mut runtime = ChainRuntime::load(temp_settings()).unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token("topup", "alice", TokenEntryType::Topup, 30, json!({})),
+            )
+            .unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token(
+                    "billing-transfer:1",
+                    "alice",
+                    TokenEntryType::TransferOut,
+                    -20,
+                    json!({}),
+                ),
+            )
+            .unwrap();
+        let credit = runtime.submit_token(
+            "billing",
+            token(
+                "billing-transfer:1",
+                "bob",
+                TokenEntryType::TransferIn,
+                20,
+                json!({"paid_tokens": 20}),
+            ),
+        );
+        assert!(matches!(
+            ledger_error(credit.unwrap_err()),
+            LedgerError::RequestIdConflict { .. }
+        ));
+    }
+
+    /// IDPAY-G04: an atomic transfer debits and credits in one block, keeps
+    /// the paid/free composition and conserves the total supply.
+    #[test]
+    fn atomic_transfer_moves_both_legs_in_one_block() {
+        let settings = temp_settings();
+        let mut runtime = ChainRuntime::load(settings.clone()).unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token("topup", "alice", TokenEntryType::Topup, 100, json!({})),
+            )
+            .unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token("grant", "alice", TokenEntryType::Grant, 30, json!({})),
+            )
+            .unwrap();
+        let height = runtime.status().height;
+
+        let result = runtime
+            .submit_transfer("billing", transfer("transfer:alice:t1", "alice", "bob", 90))
+            .unwrap();
+        assert!(!result.duplicate);
+        assert_eq!(
+            runtime.status().height,
+            height + 1,
+            "both legs share one block"
+        );
+        let sent = result.entry.unwrap();
+        let received = result.counterparty_entry.unwrap();
+        assert_eq!(sent.entry_type, "transfer_out");
+        assert_eq!(sent.delta, -90);
+        assert_eq!(sent.meta["free_used"], 30);
+        assert_eq!(sent.meta["paid_used"], 60);
+        assert_eq!(received.entry_type, "transfer_in");
+        assert_eq!(received.delta, 90);
+        assert_eq!(received.account_id, "bob");
+        assert_eq!(sent.tx_id, received.tx_id);
+        assert_eq!(result.counterparty_snapshot.unwrap().balance, 90);
+
+        let alice = runtime.account_snapshot(&user("alice"));
+        let bob = runtime.account_snapshot(&user("bob"));
+        assert_eq!(
+            (alice.balance, alice.paid_balance, alice.free_balance),
+            (40, 40, 0)
+        );
+        assert_eq!(
+            (bob.balance, bob.paid_balance, bob.free_balance),
+            (90, 60, 30)
+        );
+
+        let retry = runtime
+            .submit_transfer("billing", transfer("transfer:alice:t1", "alice", "bob", 90))
+            .unwrap();
+        assert!(retry.duplicate);
+        assert_eq!(retry.entry.unwrap().delta, -90);
+        assert_eq!(retry.counterparty_entry.unwrap().delta, 90);
+        assert_eq!(runtime.account_snapshot(&user("bob")).balance, 90);
+
+        let conflict = runtime.submit_transfer(
+            "billing",
+            transfer("transfer:alice:t1", "alice", "carol", 90),
+        );
+        assert!(matches!(
+            ledger_error(conflict.unwrap_err()),
+            LedgerError::RequestIdConflict { .. }
+        ));
+        drop(runtime);
+
+        let restored = ChainRuntime::load(settings).unwrap();
+        assert_eq!(restored.account_snapshot(&user("alice")).balance, 40);
+        assert_eq!(restored.account_snapshot(&user("bob")).balance, 90);
+        assert_eq!(
+            restored.account_ledger(&user("bob"), 10)[0].entry_type,
+            "transfer_in"
+        );
+    }
+
+    /// A transfer that exceeds the available (unreserved) balance writes
+    /// nothing at all: no partial debit, no shortfall entry.
+    #[test]
+    fn atomic_transfer_is_all_or_nothing_and_respects_reservations() {
+        let mut runtime = ChainRuntime::load(temp_settings()).unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token("topup", "alice", TokenEntryType::Topup, 50, json!({})),
+            )
+            .unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token(
+                    "hold",
+                    "alice",
+                    TokenEntryType::Reserve,
+                    0,
+                    json!({"reservation_id": "job", "reserved": 20}),
+                ),
+            )
+            .unwrap();
+        let height = runtime.status().height;
+
+        let err = runtime
+            .submit_transfer(
+                "billing",
+                transfer("transfer:alice:big", "alice", "bob", 31),
+            )
+            .unwrap_err();
+        assert_eq!(
+            ledger_error(err),
+            LedgerError::InsufficientTokens {
+                requested: 31,
+                available: 30
+            }
+        );
+        assert_eq!(runtime.status().height, height);
+        assert_eq!(runtime.account_snapshot(&user("alice")).balance, 50);
+        assert_eq!(runtime.account_snapshot(&user("bob")).balance, 0);
+        assert!(runtime.account_ledger(&user("bob"), 10).is_empty());
+
+        // The refused id was not consumed, so a corrected retry can succeed.
+        let ok = runtime
+            .submit_transfer("billing", transfer("transfer:alice:ok", "alice", "bob", 30))
+            .unwrap();
+        assert_eq!(ok.counterparty_entry.unwrap().delta, 30);
+    }
+
+    #[test]
+    fn atomic_transfer_rejects_bad_requests() {
+        let mut runtime = ChainRuntime::load(temp_settings()).unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token("topup", "alice", TokenEntryType::Topup, 50, json!({})),
+            )
+            .unwrap();
+        assert!(
+            runtime
+                .submit_transfer("billing", transfer("t-self", "alice", "alice", 5))
+                .is_err()
+        );
+        assert!(
+            runtime
+                .submit_transfer("billing", transfer("t-zero", "alice", "bob", 0))
+                .is_err()
+        );
+        let mut no_id = transfer("x", "alice", "bob", 5);
+        no_id.request_id = Some("  ".to_string());
+        assert!(runtime.submit_transfer("billing", no_id).is_err());
+        assert_eq!(runtime.account_snapshot(&user("alice")).balance, 50);
     }
 }
