@@ -230,6 +230,12 @@ pub enum ChainEvent {
     LoginObserved(LoginObservedRequest),
     PaymentCaptured(PaymentCaptureRequest),
     TokenMutation(TokenMutationRequest),
+    /// Both legs of a user-to-user (or account-to-account) transfer, sealed in
+    /// one transaction so the debit and the credit commit or fail together.
+    ///
+    /// A chain that contains this event cannot be replayed by an nmchain
+    /// build older than the one that introduced `atomic_transfer_v1`.
+    TokenTransfer(TokenTransferRequest),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -288,6 +294,32 @@ pub struct TokenMutationRequest {
     pub meta: Value,
 }
 
+/// Moves `tokens` from one account to another in a single ledger transaction.
+///
+/// The sender must hold at least `tokens` available (balance minus
+/// reservations); otherwise the request is refused and nothing is written.
+/// Free tokens are spent first, and the recipient receives the same paid and
+/// free composition, so a transfer can never mint or destroy tokens.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TokenTransferRequest {
+    /// Required: retries with the same id and the same transfer are
+    /// idempotent; the same id with a different transfer is a conflict.
+    pub request_id: Option<String>,
+    #[serde(default = "default_user_scope")]
+    pub from_scope: AccountScope,
+    pub from_account_id: String,
+    #[serde(default = "default_user_scope")]
+    pub to_scope: AccountScope,
+    pub to_account_id: String,
+    pub tokens: i64,
+    #[serde(default)]
+    pub meta: Value,
+}
+
+fn default_user_scope() -> AccountScope {
+    AccountScope::User
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Block {
     pub index: u64,
@@ -316,6 +348,8 @@ pub struct ChainStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmitResult {
+    /// True when the request id was already processed for this caller with
+    /// the same operation; `entry` then carries the original outcome.
     pub duplicate: bool,
     pub tx_id: Option<String>,
     pub block_index: u64,
@@ -323,6 +357,11 @@ pub struct SubmitResult {
     pub head_hash: String,
     pub snapshot: Option<AccountSnapshot>,
     pub entry: Option<LedgerEntry>,
+    /// The recipient side of a [`TokenTransferRequest`]; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty_snapshot: Option<AccountSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterparty_entry: Option<LedgerEntry>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
