@@ -2,9 +2,8 @@ use anyhow::Context;
 use nmchain::api::{ApiState, router};
 use nmchain::chain::ChainRuntime;
 use nmchain::config::Settings;
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -15,8 +14,22 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let settings = Settings::from_env()?;
-    if settings.app_tokens.is_empty() && settings.auth_session_url.is_none() {
-        warn!("NMCHAIN auth is not configured; the API is running without bearer-token protection");
+    if !settings.auth_configured() {
+        if settings.insecure_allow_unauthenticated {
+            warn!(
+                "INSECURE: NMCHAIN_INSECURE_ALLOW_UNAUTHENTICATED is set and no auth is configured; the API is open to anyone who can reach it (local development only)"
+            );
+        } else {
+            error!(
+                "NMCHAIN auth is not configured (no NMCHAIN_APP_TOKENS and no NMCHAIN_AUTH_SESSION_URL); every API route except /health answers 503 auth_not_configured"
+            );
+        }
+    }
+    if !settings.agent_action_writers.is_empty() {
+        warn!(
+            writers = ?settings.agent_action_writers,
+            "agent_action events are enabled; once one is written, nmchain builds older than agent_action_v1 cannot replay this chain"
+        );
     }
     let runtime = ChainRuntime::load(settings.clone())?;
     let status = runtime.status();
@@ -33,14 +46,7 @@ async fn main() -> anyhow::Result<()> {
         "nmchain ready"
     );
 
-    let state = ApiState {
-        runtime: Arc::new(RwLock::new(runtime)),
-        tokens: Arc::new(settings.app_tokens.clone()),
-        auth_session_url: settings.auth_session_url.clone(),
-        auth_client,
-        auth_cache_ttl_ms: settings.auth_cache_ttl_ms,
-        auth_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
-    };
+    let state = ApiState::new(runtime, &settings, auth_client);
 
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&settings.listen)

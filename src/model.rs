@@ -236,6 +236,147 @@ pub enum ChainEvent {
     /// A chain that contains this event cannot be replayed by an nmchain
     /// build older than the one that introduced `atomic_transfer_v1`.
     TokenTransfer(TokenTransferRequest),
+    /// One audited step of an agent action through the estate MCP hub
+    /// (ExecPlan estate-mcp-agentic-interfaces, D-008): an R1+ tool call, an
+    /// approval request, decision or consumption. Digests only: no
+    /// arguments, results or secrets. It changes no account.
+    ///
+    /// Written only when `NMCHAIN_AGENT_ACTION_WRITERS` names the writer. A
+    /// chain that contains this event cannot be replayed by an nmchain build
+    /// older than the one that introduced `agent_action_v1`.
+    AgentAction(AgentActionRequest),
+}
+
+impl ChainEvent {
+    /// Every event type, as stored in the `event` tag and accepted by
+    /// `GET /api/events?type=`.
+    pub const TYPES: [&'static str; 7] = [
+        "genesis",
+        "identity_upsert",
+        "login_observed",
+        "payment_captured",
+        "token_mutation",
+        "token_transfer",
+        "agent_action",
+    ];
+
+    /// The event's `event` tag.
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            Self::Genesis(_) => "genesis",
+            Self::IdentityUpsert(_) => "identity_upsert",
+            Self::LoginObserved(_) => "login_observed",
+            Self::PaymentCaptured(_) => "payment_captured",
+            Self::TokenMutation(_) => "token_mutation",
+            Self::TokenTransfer(_) => "token_transfer",
+            Self::AgentAction(_) => "agent_action",
+        }
+    }
+}
+
+/// An audited agent action (see [`ChainEvent::AgentAction`]).
+///
+/// The HTTP endpoint refuses any field not listed here, so a payload or a
+/// secret cannot ride along; stored events are read leniently so a later
+/// build may add fields without breaking replay here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentActionRequest {
+    /// Required: the hub's idempotency key (its outbox retries it).
+    pub request_id: Option<String>,
+    /// The caller the action was made for, e.g. `user:alice` or
+    /// `service_account:svc-conductor-agent`.
+    pub principal: String,
+    /// The delegation chain, outermost first (e.g. `["gail-mcp-hub"]`).
+    #[serde(default)]
+    pub act_chain: Vec<String>,
+    /// Downstream MCP server, e.g. `refiner`.
+    pub server: String,
+    /// Tool name, e.g. `solver_job_submit`.
+    pub tool: String,
+    /// `sha256:<64 lowercase hex>` of the canonical arguments.
+    pub args_digest: String,
+    /// Risk class: `R0`..`R5` or `RP`.
+    pub risk: String,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    /// What happened at this step; see `AGENT_ACTION_OUTCOMES`.
+    pub outcome: String,
+    /// `sha256:<64 lowercase hex>` of the result, when there is one.
+    #[serde(default)]
+    pub result_digest: Option<String>,
+    /// When the hub observed the step (RFC 3339). The transaction also
+    /// carries nmchain's own time.
+    #[serde(default)]
+    pub ts: Option<String>,
+}
+
+/// The fields `POST /api/events/agent_action` accepts.
+pub const AGENT_ACTION_FIELDS: [&str; 11] = [
+    "request_id",
+    "principal",
+    "act_chain",
+    "server",
+    "tool",
+    "args_digest",
+    "risk",
+    "approval_id",
+    "outcome",
+    "result_digest",
+    "ts",
+];
+
+/// Risk classes (ExecPlan section 5.3).
+pub const AGENT_ACTION_RISKS: [&str; 7] = ["R0", "R1", "R2", "R3", "R4", "R5", "RP"];
+
+/// Steps of an audited agent action (ExecPlan section 6.5).
+pub const AGENT_ACTION_OUTCOMES: [&str; 10] = [
+    "approval_requested",
+    "approval_granted",
+    "approval_denied",
+    "approval_expired",
+    "approval_consumed",
+    "dispatched",
+    "succeeded",
+    "failed",
+    "refused",
+    "reconciliation_required",
+];
+
+/// One transaction returned by `GET /api/events`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub block_index: u64,
+    pub block_hash: String,
+    pub tx_id: String,
+    pub request_id: Option<String>,
+    pub ts: String,
+    pub actor_app: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub event: ChainEvent,
+}
+
+/// Filters for `GET /api/events`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct EventQuery {
+    /// One of [`ChainEvent::TYPES`].
+    #[serde(rename = "type")]
+    pub event_type: Option<String>,
+    /// Exact `actor_app`, e.g. `billing` or `user:svc-gail-mcp-hub`.
+    pub actor: Option<String>,
+    /// RFC 3339; only transactions at or after this time.
+    pub since: Option<String>,
+    /// Cursor: only blocks after this index (use `next_after_block`).
+    pub after_block: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+/// A page of [`EventRecord`]s, oldest first.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventPage {
+    pub events: Vec<EventRecord>,
+    /// Set when more blocks may match: pass it back as `after_block`.
+    pub next_after_block: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

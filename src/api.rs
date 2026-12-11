@@ -1,7 +1,9 @@
 use crate::chain::{ChainRuntime, LedgerError};
+use crate::config::Settings;
 use crate::model::{
-    AccountRef, AccountScope, IdentityUpsertRequest, ListQuery, LoginObservedRequest,
-    PaymentCaptureRequest, SubmitResult, TokenMutationRequest, TokenTransferRequest,
+    AGENT_ACTION_FIELDS, AccountRef, AccountScope, AgentActionRequest, EventQuery,
+    IdentityUpsertRequest, ListQuery, LoginObservedRequest, PaymentCaptureRequest, SubmitResult,
+    TokenMutationRequest, TokenTransferRequest,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -32,6 +34,11 @@ pub struct ApiState {
     pub auth_client: reqwest::Client,
     pub auth_cache_ttl_ms: u64,
     pub auth_cache: Arc<AsyncRwLock<HashMap<String, AuthCacheEntry>>>,
+    /// `NMCHAIN_INSECURE_ALLOW_UNAUTHENTICATED`: with no credential source,
+    /// serve as the `development` actor instead of failing closed.
+    pub allow_unauthenticated: bool,
+    /// `NMCHAIN_AGENT_ACTION_WRITERS`; empty keeps `agent_action` off.
+    pub agent_action_writers: Arc<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +139,24 @@ struct SessionResponse {
 }
 
 impl ApiState {
+    /// State for `runtime` with the auth settings from `settings`.
+    pub fn new(runtime: ChainRuntime, settings: &Settings, auth_client: reqwest::Client) -> Self {
+        Self {
+            runtime: Arc::new(RwLock::new(runtime)),
+            tokens: Arc::new(settings.app_tokens.clone()),
+            auth_session_url: settings.auth_session_url.clone(),
+            auth_client,
+            auth_cache_ttl_ms: settings.auth_cache_ttl_ms,
+            auth_cache: Arc::new(AsyncRwLock::new(HashMap::new())),
+            allow_unauthenticated: settings.insecure_allow_unauthenticated,
+            agent_action_writers: Arc::new(settings.agent_action_writers.clone()),
+        }
+    }
+
+    fn agent_actions_enabled(&self) -> bool {
+        !self.agent_action_writers.is_empty()
+    }
+
     fn auth_enabled(&self) -> bool {
         !self.tokens.is_empty()
             || self
@@ -251,6 +276,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/events/payment", post(submit_payment))
         .route("/api/events/token", post(submit_token))
         .route("/api/events/transfer", post(submit_transfer))
+        .route("/api/events/agent_action", post(submit_agent_action))
+        .route("/api/events", get(list_events))
         .with_state(state)
 }
 
@@ -264,15 +291,29 @@ async fn health(State(state): State<ApiState>) -> impl IntoResponse {
         //   operation returns 409 request_id_conflict (IDPAY-G01);
         // - atomic_transfer_v1: POST /api/events/transfer (IDPAY-G04);
         // - scoped_session_auth_v1: Customers sessions need nmchain claims
-        //   and only internal service accounts may write (IDPAY-G02).
-        "features": [
-            "atomic_cashout_v1",
-            "idempotent_entry_v1",
-            "request_conflict_v1",
-            "atomic_transfer_v1",
-            "scoped_session_auth_v1",
-        ],
+        //   and only internal service accounts may write (IDPAY-G02);
+        // - fail_closed_auth_v1: without a credential source the API answers
+        //   503 auth_not_configured unless the insecure dev flag is set;
+        // - events_query_v1: GET /api/events?type&actor&since&after_block;
+        // - agent_action_v1: POST /api/events/agent_action is enabled.
+        "features": features(&state),
     }))
+}
+
+fn features(state: &ApiState) -> Vec<&'static str> {
+    let mut features = vec![
+        "atomic_cashout_v1",
+        "idempotent_entry_v1",
+        "request_conflict_v1",
+        "atomic_transfer_v1",
+        "scoped_session_auth_v1",
+        "fail_closed_auth_v1",
+        "events_query_v1",
+    ];
+    if state.agent_actions_enabled() {
+        features.push("agent_action_v1");
+    }
+    features
 }
 
 async fn chain_status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -441,6 +482,91 @@ async fn submit_transfer(
     }
 }
 
+/// `GET /api/events?type&actor&since&after_block&limit`: transactions,
+/// oldest first. Needs read access, like `/api/blocks`.
+async fn list_events(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<EventQuery>,
+) -> Response {
+    if let Err(response) = authorize(&state, &headers, Access::Read).await {
+        return response;
+    }
+    let runtime = state.runtime.read().unwrap();
+    match runtime.query_events(&query) {
+        Ok(page) => Json(page).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/events/agent_action` (D-008). Off (404) unless
+/// `NMCHAIN_AGENT_ACTION_WRITERS` is set, and then only for those actors.
+/// The body may carry only the audited fields: no payloads, no `meta`.
+async fn submit_agent_action(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !state.agent_actions_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "agent_actions_disabled" })),
+        )
+            .into_response();
+    }
+    let app = match authorize(&state, &headers, Access::Write).await {
+        Ok(app) => app,
+        Err(response) => return response,
+    };
+    if !state.agent_action_writers.contains(&app) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "agent_action_writer_not_allowed" })),
+        )
+            .into_response();
+    }
+    let Some(fields) = body.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "agent action must be a JSON object" })),
+        )
+            .into_response();
+    };
+    let unknown: Vec<&str> = fields
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !AGENT_ACTION_FIELDS.contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("unknown agent action fields: {}", unknown.join(", ")),
+            })),
+        )
+            .into_response();
+    }
+    let payload: AgentActionRequest = match serde_json::from_value(body) {
+        Ok(payload) => payload,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let mut runtime = state.runtime.write().unwrap();
+    match runtime.submit_agent_action(&app, payload) {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => submit_error_response(err),
+    }
+}
+
 /// Business-rule refusals are `409` with a stable `error` code; anything
 /// else is treated as a malformed request, as before.
 fn submit_error_response(err: anyhow::Error) -> Response {
@@ -484,7 +610,15 @@ async fn authorize(
     access: Access,
 ) -> Result<String, Response> {
     if !state.auth_enabled() {
-        return Ok("development".to_string());
+        // Fail closed: an unconfigured ledger is never open by accident.
+        if state.allow_unauthenticated {
+            return Ok("development".to_string());
+        }
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "auth_not_configured" })),
+        )
+            .into_response());
     }
     let Some(raw_auth) = headers
         .get(axum::http::header::AUTHORIZATION)
