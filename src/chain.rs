@@ -1,9 +1,10 @@
 use crate::config::Settings;
 use crate::model::{
-    AccountRef, AccountScope, AccountSnapshot, AccountState, Block, ChainEvent, ChainStatus,
-    GenesisEvent, IdentityState, IdentityUpsertRequest, LedgerEntry, LoginObservedRequest,
-    PaymentCaptureRequest, SubmitResult, TokenEntryType, TokenMutationRequest,
-    TokenTransferRequest, TxEnvelope, now_rfc3339,
+    AGENT_ACTION_OUTCOMES, AGENT_ACTION_RISKS, AccountRef, AccountScope, AccountSnapshot,
+    AccountState, AgentActionRequest, Block, ChainEvent, ChainStatus, EventPage, EventQuery,
+    EventRecord, GenesisEvent, IdentityState, IdentityUpsertRequest, LedgerEntry,
+    LoginObservedRequest, PaymentCaptureRequest, SubmitResult, TokenEntryType,
+    TokenMutationRequest, TokenTransferRequest, TxEnvelope, now_rfc3339,
 };
 use anyhow::{Context, bail};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -268,6 +269,103 @@ impl ChainRuntime {
         self.submit(actor_app, event, Some(from), Some(to))
     }
 
+    /// Appends an audited agent action (digests only). The caller must
+    /// already be an allowed writer; see `NMCHAIN_AGENT_ACTION_WRITERS`.
+    pub fn submit_agent_action(
+        &mut self,
+        actor_app: &str,
+        request: AgentActionRequest,
+    ) -> anyhow::Result<SubmitResult> {
+        let request = validate_agent_action(request)?;
+        self.submit(actor_app, ChainEvent::AgentAction(request), None, None)
+    }
+
+    /// Transactions matching `query`, oldest first, at most `limit`
+    /// (default 100, at most 500) and never splitting a block.
+    pub fn query_events(&self, query: &EventQuery) -> anyhow::Result<EventPage> {
+        let event_type = match query
+            .event_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => {
+                let value = value.to_ascii_lowercase();
+                if !ChainEvent::TYPES.contains(&value.as_str()) {
+                    bail!(
+                        "unknown event type '{value}'; expected one of {}",
+                        ChainEvent::TYPES.join(", ")
+                    );
+                }
+                Some(value)
+            }
+            None => None,
+        };
+        let actor = query
+            .actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let since = match query
+            .since
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => Some(
+                chrono::DateTime::parse_from_rfc3339(value)
+                    .map_err(|_| anyhow::anyhow!("since must be an RFC 3339 timestamp"))?,
+            ),
+            None => None,
+        };
+        let limit = query.limit.unwrap_or(100).clamp(1, 500);
+
+        let mut events = Vec::new();
+        let mut next_after_block = None;
+        for block in &self.blocks {
+            if query.after_block.is_some_and(|after| block.index <= after) {
+                continue;
+            }
+            if events.len() >= limit {
+                next_after_block = events.last().map(|record: &EventRecord| record.block_index);
+                break;
+            }
+            for tx in &block.transactions {
+                if event_type
+                    .as_deref()
+                    .is_some_and(|wanted| tx.event.event_type() != wanted)
+                {
+                    continue;
+                }
+                if actor.is_some_and(|wanted| tx.actor_app != wanted) {
+                    continue;
+                }
+                if let Some(since) = since {
+                    // Stored timestamps are RFC 3339 (`now_rfc3339`); one that
+                    // does not parse is never "since" anything.
+                    match chrono::DateTime::parse_from_rfc3339(&tx.ts) {
+                        Ok(ts) if ts >= since => {}
+                        _ => continue,
+                    }
+                }
+                events.push(EventRecord {
+                    block_index: block.index,
+                    block_hash: block.hash.clone(),
+                    tx_id: tx.tx_id.clone(),
+                    request_id: tx.request_id.clone(),
+                    ts: tx.ts.clone(),
+                    actor_app: tx.actor_app.clone(),
+                    event_type: tx.event.event_type().to_string(),
+                    event: tx.event.clone(),
+                });
+            }
+        }
+        Ok(EventPage {
+            events,
+            next_after_block,
+        })
+    }
+
     /// The ledger entry this caller recorded on `account` under `request_id`.
     fn recorded_entry(
         &self,
@@ -519,7 +617,8 @@ fn apply_event(
     let mut counterparty_snapshot = None;
     let mut counterparty_entry = None;
     match &tx.event {
-        ChainEvent::Genesis(_) => {}
+        // Audit records only: no account changes.
+        ChainEvent::Genesis(_) | ChainEvent::AgentAction(_) => {}
         ChainEvent::IdentityUpsert(event) => {
             let account =
                 AccountRef::new(AccountScope::User, normalize_account_id(&event.user_id)?);
@@ -806,6 +905,20 @@ fn request_fingerprint(event: &ChainEvent) -> anyhow::Result<RequestFingerprint>
             "to_scope": event.to_scope,
             "to_account_id": event.to_account_id.trim(),
             "tokens": event.tokens,
+        }),
+        // Every field is part of the audited fact.
+        ChainEvent::AgentAction(event) => json!({
+            "event": "agent_action",
+            "principal": event.principal,
+            "act_chain": event.act_chain,
+            "server": event.server,
+            "tool": event.tool,
+            "args_digest": event.args_digest,
+            "risk": event.risk,
+            "approval_id": event.approval_id,
+            "outcome": event.outcome,
+            "result_digest": event.result_digest,
+            "ts": event.ts,
         }),
     };
     let bytes =
@@ -1457,7 +1570,106 @@ fn event_request_id(event: &ChainEvent) -> Option<&str> {
         ChainEvent::PaymentCaptured(event) => event.request_id.as_deref(),
         ChainEvent::TokenMutation(event) => event.request_id.as_deref(),
         ChainEvent::TokenTransfer(event) => event.request_id.as_deref(),
+        ChainEvent::AgentAction(event) => event.request_id.as_deref(),
     }
+}
+
+/// Checks an agent action before it is sealed (D-008: digests and
+/// identifiers only). Values are trimmed; nothing else is rewritten.
+fn validate_agent_action(request: AgentActionRequest) -> anyhow::Result<AgentActionRequest> {
+    fn text(field: &str, value: &str, max: usize) -> anyhow::Result<String> {
+        let value = value.trim();
+        if value.is_empty() || value.chars().count() > max {
+            bail!("{field} must be 1 to {max} characters");
+        }
+        if value.chars().any(char::is_control) {
+            bail!("{field} must not contain control characters");
+        }
+        Ok(value.to_string())
+    }
+    fn name(field: &str, value: &str, max: usize, extra: &[char]) -> anyhow::Result<String> {
+        let value = text(field, value, max)?;
+        if !value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | ':') || extra.contains(&ch)
+        }) {
+            bail!("{field} may contain only ASCII letters, digits and . _ - :");
+        }
+        Ok(value)
+    }
+    fn digest(field: &str, value: &str) -> anyhow::Result<String> {
+        let value = value.trim();
+        let hex = value.strip_prefix("sha256:").unwrap_or_default();
+        if hex.len() != 64 || !hex.chars().all(|ch| matches!(ch, '0'..='9' | 'a'..='f')) {
+            bail!("{field} must be sha256:<64 lowercase hex characters>");
+        }
+        Ok(value.to_string())
+    }
+
+    let request_id = text(
+        "request_id",
+        request.request_id.as_deref().unwrap_or_default(),
+        200,
+    )
+    .map_err(|_| {
+        anyhow::anyhow!("request_id is required for agent actions (1 to 200 characters)")
+    })?;
+    if request.act_chain.len() > 8 {
+        bail!("act_chain may name at most 8 actors");
+    }
+    let act_chain = request
+        .act_chain
+        .iter()
+        .map(|actor| text("act_chain entries", actor, 200))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let risk = request.risk.trim().to_ascii_uppercase();
+    if !AGENT_ACTION_RISKS.contains(&risk.as_str()) {
+        bail!("risk must be one of {}", AGENT_ACTION_RISKS.join(", "));
+    }
+    let outcome = request.outcome.trim().to_ascii_lowercase();
+    if !AGENT_ACTION_OUTCOMES.contains(&outcome.as_str()) {
+        bail!(
+            "outcome must be one of {}",
+            AGENT_ACTION_OUTCOMES.join(", ")
+        );
+    }
+    let ts = match request
+        .ts
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map_err(|_| anyhow::anyhow!("ts must be an RFC 3339 timestamp"))?;
+            Some(value.to_string())
+        }
+        None => None,
+    };
+    Ok(AgentActionRequest {
+        request_id: Some(request_id),
+        principal: text("principal", &request.principal, 200)?,
+        act_chain,
+        server: name("server", &request.server, 64, &[])?,
+        tool: name("tool", &request.tool, 128, &['/'])?,
+        args_digest: digest("args_digest", &request.args_digest)?,
+        risk,
+        approval_id: request
+            .approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| text("approval_id", value, 200))
+            .transpose()?,
+        outcome,
+        result_digest: request
+            .result_digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| digest("result_digest", value))
+            .transpose()?,
+        ts,
+    })
 }
 
 fn ensure_object(value: &Value) -> Map<String, Value> {
@@ -1525,6 +1737,8 @@ mod tests {
             auth_session_url: None,
             auth_cache_ttl_ms: 15_000,
             auth_timeout_ms: 3_000,
+            insecure_allow_unauthenticated: false,
+            agent_action_writers: Vec::new(),
         }
     }
 
@@ -2406,5 +2620,242 @@ mod tests {
         no_id.request_id = Some("  ".to_string());
         assert!(runtime.submit_transfer("billing", no_id).is_err());
         assert_eq!(runtime.account_snapshot(&user("alice")).balance, 50);
+    }
+
+    fn agent_action(request_id: &str, outcome: &str) -> AgentActionRequest {
+        AgentActionRequest {
+            request_id: Some(request_id.to_string()),
+            principal: "service_account:svc-conductor-agent".to_string(),
+            act_chain: vec!["gail-mcp-hub".to_string()],
+            server: "refiner".to_string(),
+            tool: "solver_job_submit".to_string(),
+            args_digest: format!("sha256:{}", "a".repeat(64)),
+            risk: "R1".to_string(),
+            approval_id: Some("appr-1".to_string()),
+            outcome: outcome.to_string(),
+            result_digest: None,
+            ts: Some("2026-12-11T12:00:00Z".to_string()),
+        }
+    }
+
+    #[test]
+    fn agent_actions_are_sealed_replayed_and_change_no_account() {
+        let settings = temp_settings();
+        let mut runtime = ChainRuntime::load(settings.clone()).unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token("grant-1", "alice", TokenEntryType::Grant, 10, json!({})),
+            )
+            .unwrap();
+        let before = compute_state_hash(&runtime.projection.accounts).unwrap();
+        let sealed = runtime
+            .submit_agent_action("audit-sink", agent_action("act-1", "dispatched"))
+            .unwrap();
+        assert!(!sealed.duplicate);
+        assert!(sealed.entry.is_none() && sealed.snapshot.is_none());
+        assert_eq!(
+            compute_state_hash(&runtime.projection.accounts).unwrap(),
+            before
+        );
+
+        // An identical retry is a duplicate; the same id for another fact
+        // is a conflict.
+        let retry = runtime
+            .submit_agent_action("audit-sink", agent_action("act-1", "dispatched"))
+            .unwrap();
+        assert!(retry.duplicate);
+        let conflict = runtime
+            .submit_agent_action("audit-sink", agent_action("act-1", "succeeded"))
+            .unwrap_err();
+        assert_eq!(
+            ledger_error(conflict),
+            LedgerError::RequestIdConflict {
+                request_id: "act-1".to_string()
+            }
+        );
+        assert_eq!(runtime.blocks.len(), 3);
+
+        // The chain still loads, verifies and keeps idempotency on replay.
+        drop(runtime);
+        let mut reloaded = ChainRuntime::load(settings).unwrap();
+        assert_eq!(reloaded.blocks.len(), 3);
+        assert!(
+            reloaded
+                .submit_agent_action("audit-sink", agent_action("act-1", "dispatched"))
+                .unwrap()
+                .duplicate
+        );
+        assert_eq!(
+            reloaded
+                .account_snapshot(&AccountRef::new(AccountScope::User, "alice"))
+                .balance,
+            10
+        );
+    }
+
+    #[test]
+    fn agent_actions_carry_digests_and_identifiers_only() {
+        let mut runtime = ChainRuntime::load(temp_settings()).unwrap();
+        type Mutation = Box<dyn Fn(&mut AgentActionRequest)>;
+        let cases: Vec<(&str, Mutation)> = vec![
+            ("no request id", Box::new(|r| r.request_id = None)),
+            (
+                "blank request id",
+                Box::new(|r| r.request_id = Some(" ".into())),
+            ),
+            ("blank principal", Box::new(|r| r.principal = String::new())),
+            ("control chars", Box::new(|r| r.principal = "a\nb".into())),
+            ("server spaces", Box::new(|r| r.server = "ref iner".into())),
+            ("tool payload", Box::new(|r| r.tool = "x {\"a\":1}".into())),
+            (
+                "bare hex digest",
+                Box::new(|r| r.args_digest = "a".repeat(64)),
+            ),
+            (
+                "short digest",
+                Box::new(|r| r.args_digest = "sha256:abc".into()),
+            ),
+            (
+                "upper digest",
+                Box::new(|r| r.args_digest = format!("sha256:{}", "A".repeat(64))),
+            ),
+            (
+                "plain result",
+                Box::new(|r| r.result_digest = Some("ok".into())),
+            ),
+            ("risk", Box::new(|r| r.risk = "R9".into())),
+            ("outcome", Box::new(|r| r.outcome = "maybe".into())),
+            ("ts", Box::new(|r| r.ts = Some("yesterday".into()))),
+            (
+                "long chain",
+                Box::new(|r| r.act_chain = vec!["hub".into(); 9]),
+            ),
+        ];
+        for (label, mutate) in cases {
+            let mut request = agent_action(&format!("bad-{label}"), "dispatched");
+            mutate(&mut request);
+            assert!(
+                runtime.submit_agent_action("audit-sink", request).is_err(),
+                "accepted: {label}"
+            );
+        }
+        assert_eq!(runtime.blocks.len(), 1, "nothing was sealed");
+
+        // Values are trimmed and the risk and outcome normalised.
+        let mut request = agent_action(" ok-1 ", " Dispatched ");
+        request.risk = "r2".to_string();
+        request.result_digest = Some(format!("sha256:{}", "0".repeat(64)));
+        runtime.submit_agent_action("audit-sink", request).unwrap();
+        let ChainEvent::AgentAction(stored) = &runtime.blocks[1].transactions[0].event else {
+            panic!("not an agent action");
+        };
+        assert_eq!(stored.request_id.as_deref(), Some("ok-1"));
+        assert_eq!(stored.risk, "R2");
+        assert_eq!(stored.outcome, "dispatched");
+    }
+
+    #[test]
+    fn events_are_filtered_by_type_actor_and_time_and_paged_by_block() {
+        let mut runtime = ChainRuntime::load(temp_settings()).unwrap();
+        runtime
+            .submit_token(
+                "billing",
+                token("grant-1", "alice", TokenEntryType::Grant, 10, json!({})),
+            )
+            .unwrap();
+        for id in ["a-1", "a-2", "a-3"] {
+            runtime
+                .submit_agent_action("audit-sink", agent_action(id, "dispatched"))
+                .unwrap();
+        }
+
+        let all = runtime.query_events(&EventQuery::default()).unwrap();
+        assert_eq!(
+            all.events
+                .iter()
+                .map(|record| record.event_type.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "genesis",
+                "token_mutation",
+                "agent_action",
+                "agent_action",
+                "agent_action"
+            ]
+        );
+        assert_eq!(all.next_after_block, None);
+
+        let actions = runtime
+            .query_events(&EventQuery {
+                event_type: Some("Agent_Action".to_string()),
+                actor: Some("audit-sink".to_string()),
+                ..EventQuery::default()
+            })
+            .unwrap();
+        assert_eq!(actions.events.len(), 3);
+        let billing = runtime
+            .query_events(&EventQuery {
+                actor: Some("billing".to_string()),
+                ..EventQuery::default()
+            })
+            .unwrap();
+        assert_eq!(billing.events.len(), 1);
+        assert_eq!(billing.events[0].event_type, "token_mutation");
+
+        // Paging: two at a time, resuming after the last block returned.
+        let first = runtime
+            .query_events(&EventQuery {
+                event_type: Some("agent_action".to_string()),
+                limit: Some(2),
+                ..EventQuery::default()
+            })
+            .unwrap();
+        assert_eq!(first.events.len(), 2);
+        let cursor = first.next_after_block.expect("more pages");
+        let second = runtime
+            .query_events(&EventQuery {
+                event_type: Some("agent_action".to_string()),
+                after_block: Some(cursor),
+                limit: Some(2),
+                ..EventQuery::default()
+            })
+            .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.next_after_block, None);
+        assert_eq!(
+            second.events[0].request_id.as_deref(),
+            Some("a-3"),
+            "no event skipped or repeated"
+        );
+
+        // since: everything was written just now.
+        let future = runtime
+            .query_events(&EventQuery {
+                since: Some("2999-01-01T00:00:00Z".to_string()),
+                ..EventQuery::default()
+            })
+            .unwrap();
+        assert!(future.events.is_empty());
+        let past = runtime
+            .query_events(&EventQuery {
+                since: Some("2000-01-01T00:00:00+00:00".to_string()),
+                ..EventQuery::default()
+            })
+            .unwrap();
+        assert_eq!(past.events.len(), 5);
+
+        for bad in [
+            EventQuery {
+                event_type: Some("agent".to_string()),
+                ..EventQuery::default()
+            },
+            EventQuery {
+                since: Some("yesterday".to_string()),
+                ..EventQuery::default()
+            },
+        ] {
+            assert!(runtime.query_events(&bad).is_err());
+        }
     }
 }
