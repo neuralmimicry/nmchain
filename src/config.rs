@@ -14,6 +14,14 @@ pub struct Settings {
     pub auth_session_url: Option<String>,
     pub auth_cache_ttl_ms: u64,
     pub auth_timeout_ms: u64,
+    /// `NMCHAIN_INSECURE_ALLOW_UNAUTHENTICATED`: local development only.
+    /// With no app tokens and no session URL the API otherwise fails closed
+    /// (503 `auth_not_configured`).
+    pub insecure_allow_unauthenticated: bool,
+    /// `NMCHAIN_AGENT_ACTION_WRITERS`: the actors (an app token's name, or
+    /// `user:<service account>` for a Customers session) that may append
+    /// `agent_action` events. Empty (the default) keeps the event type off.
+    pub agent_action_writers: Vec<String>,
 }
 
 impl Settings {
@@ -39,14 +47,25 @@ impl Settings {
             ]),
             auth_cache_ttl_ms: env_u64("NMCHAIN_AUTH_CACHE_TTL_MS", 15_000).clamp(1_000, 300_000),
             auth_timeout_ms: env_u64("NMCHAIN_AUTH_TIMEOUT_MS", 3_000).clamp(500, 15_000),
+            insecure_allow_unauthenticated: env_bool("NMCHAIN_INSECURE_ALLOW_UNAUTHENTICATED"),
+            agent_action_writers: parse_list(env::var("NMCHAIN_AGENT_ACTION_WRITERS").ok()),
             data_dir,
             validator_key_path,
         })
     }
 
+    /// True when the API has a credential source.
+    pub fn auth_configured(&self) -> bool {
+        !self.app_tokens.is_empty() || self.auth_session_url.is_some()
+    }
+
     pub fn auth_mode(&self) -> &'static str {
-        if self.app_tokens.is_empty() && self.auth_session_url.is_none() {
-            "open"
+        if !self.auth_configured() {
+            if self.insecure_allow_unauthenticated {
+                "open"
+            } else {
+                "unconfigured"
+            }
         } else if self.auth_session_url.is_some() && !self.app_tokens.is_empty() {
             "central+bearer"
         } else if self.auth_session_url.is_some() {
@@ -72,6 +91,30 @@ fn env_first(keys: &[&str]) -> Option<String> {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     })
+}
+
+/// `true`, `1`, `yes` or `on` (any case); anything else is false.
+fn env_bool(key: &str) -> bool {
+    env::var(key)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// A comma-separated list with blanks and duplicates dropped.
+fn parse_list(raw: Option<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw.unwrap_or_default().split(',') {
+        let item = item.trim();
+        if !item.is_empty() && !out.iter().any(|existing| existing == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
 }
 
 fn env_u64(key: &str, default: u64) -> u64 {
@@ -105,4 +148,24 @@ fn parse_app_tokens(raw: Option<String>) -> HashMap<String, String> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_drop_blanks_and_duplicates() {
+        assert_eq!(
+            parse_list(Some(
+                " gail-mcp-hub, ,user:svc-gail-mcp-hub,gail-mcp-hub ".to_string()
+            )),
+            vec![
+                "gail-mcp-hub".to_string(),
+                "user:svc-gail-mcp-hub".to_string()
+            ]
+        );
+        assert!(parse_list(None).is_empty());
+        assert!(parse_list(Some(" , ".to_string())).is_empty());
+    }
 }

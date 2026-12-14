@@ -144,6 +144,8 @@ impl Harness {
             auth_session_url: Some(format!("http://{customers_addr}/api/session")),
             auth_cache_ttl_ms: 15_000,
             auth_timeout_ms: 3_000,
+            insecure_allow_unauthenticated: false,
+            agent_action_writers: Vec::new(),
         };
         let runtime = ChainRuntime::load(settings.clone()).unwrap();
         let state = ApiState {
@@ -153,6 +155,8 @@ impl Harness {
             auth_client: reqwest::Client::new(),
             auth_cache_ttl_ms: settings.auth_cache_ttl_ms,
             auth_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            allow_unauthenticated: false,
+            agent_action_writers: Arc::new(Vec::new()),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
