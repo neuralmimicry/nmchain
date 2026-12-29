@@ -2,7 +2,11 @@ name: CI
 
 on:
   pull_request:
+  # Branch pushes are already tested by their pull request run; only
+  # main publishes images, so a second push run per branch only doubled
+  # the load on the shared X64 runner.
   push:
+    branches: [main]
 
 permissions:
   contents: read
