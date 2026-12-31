@@ -1718,7 +1718,6 @@ fn reservation_key(meta: &Map<String, Value>, request_id: Option<&str>, tx_id: &
 mod tests {
     use super::*;
     use crate::model::{AccountScope, TokenMutationRequest};
-    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_settings() -> Settings {
@@ -1742,29 +1741,52 @@ mod tests {
         }
     }
 
-    // Test vector: a two-block chain whose state hash has the older form that
-    // compute_legacy_state_hash() reproduces. The key is 32 bytes of 0x01, so the
-    // signatures are valid but protect nothing. The hashes and signatures cover every
+    // Two blocks as they are stored, signed with a test key of which only the public half
+    // is here. Fixed values on purpose: they show when a change makes stored chains
+    // unreadable. The second state hash has the older form that
+    // compute_legacy_state_hash() reproduces. The hashes and signatures cover every
     // field, including the names: change one and the blocks must be rebuilt.
+    const STORED_BLOCKS: &str = concat!(
+        "{\"index\":0,\"chain_id\":\"legacy-fixture-chain\",\"ts\":\"2026-01-01T00:00:00Z\",\"previous_hash\":\"GENESIS\",\"transactions_hash\":\"5714d9a62eee18527259c15476a8f6872b791d4f75d49ef4d67efbca68c60dc8\",\"state_hash\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"validator_id\":\"validator-test\",\"validator_public_key\":\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\",\"signature_hex\":\"41527d847ec3b620d9ee98c507cd774220937b0658b235f1cca63b0949bc87cf696c4d3b522a3c284bf91dcec08fb803b3e084bcc7934018d3687aee91ce090c\",\"hash\":\"e694e6d6b13b81798bc026991c1ad40f68b776a86a61fa4f96893696fbb610d4\",\"transactions\":[{\"tx_id\":\"00000000000000000000000000000000\",\"request_id\":\"genesis\",\"ts\":\"2026-01-01T00:00:00Z\",\"actor_app\":\"system\",\"event\":{\"event\":\"genesis\",\"chain_id\":\"legacy-fixture-chain\",\"validator_id\":\"validator-test\",\"validator_public_key\":\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"}}]}\n",
+        "{\"index\":1,\"chain_id\":\"legacy-fixture-chain\",\"ts\":\"2026-01-02T00:00:00Z\",\"previous_hash\":\"e694e6d6b13b81798bc026991c1ad40f68b776a86a61fa4f96893696fbb610d4\",\"transactions_hash\":\"5ffa4bf13fe796a53a0e1d50f19666e7162695d79ae8738674661f52f84ef9b0\",\"state_hash\":\"15933dad83d619be545b340cc3a13588c52c02a4e21477a3d25739040fc7d10a\",\"validator_id\":\"validator-test\",\"validator_public_key\":\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\",\"signature_hex\":\"a4b3301d705626d9dbcf28c34c4ea2cf06944957f67d23b35c9a3f21c1e5646100ceb48613e31c35d26f88d029e31c706c29e4db0d162156696849f197b07e06\",\"hash\":\"1a50d240b68f7cc8e087c8c1d6db9f5685cd1cbf2adb1d3d58ea8552071ffd5e\",\"transactions\":[{\"tx_id\":\"11111111111111111111111111111111\",\"request_id\":null,\"ts\":\"2026-01-02T00:00:00Z\",\"actor_app\":\"aarnn\",\"event\":{\"event\":\"identity_upsert\",\"request_id\":null,\"user_id\":\"test-user\",\"role\":\"user\",\"email\":null,\"provider\":\"local\",\"subject\":null,\"meta\":{\"source\":\"signup\"}}}]}\n"
+    );
+
+    fn stored_blocks() -> Vec<Block> {
+        STORED_BLOCKS
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    // The same chain with a validator key made for this run.
     fn write_legacy_identity_chain_fixture(settings: &Settings) {
-        fs::create_dir_all(&settings.data_dir).unwrap();
-        fs::write(
-            &settings.validator_key_path,
-            r#"{
-  "validator_id": "validator-test",
-  "secret_key_hex": "0101010101010101010101010101010101010101010101010101010101010101",
-  "public_key_hex": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-  "created_at": "2026-01-01T00:00:00Z"
-}
-"#,
-        )
-        .unwrap();
-        fs::write(
-            settings.data_dir.join("blocks.jsonl"),
-            concat!(
-                "{\"index\":0,\"chain_id\":\"legacy-fixture-chain\",\"ts\":\"2026-01-01T00:00:00Z\",\"previous_hash\":\"GENESIS\",\"transactions_hash\":\"5714d9a62eee18527259c15476a8f6872b791d4f75d49ef4d67efbca68c60dc8\",\"state_hash\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\",\"validator_id\":\"validator-test\",\"validator_public_key\":\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\",\"signature_hex\":\"41527d847ec3b620d9ee98c507cd774220937b0658b235f1cca63b0949bc87cf696c4d3b522a3c284bf91dcec08fb803b3e084bcc7934018d3687aee91ce090c\",\"hash\":\"e694e6d6b13b81798bc026991c1ad40f68b776a86a61fa4f96893696fbb610d4\",\"transactions\":[{\"tx_id\":\"00000000000000000000000000000000\",\"request_id\":\"genesis\",\"ts\":\"2026-01-01T00:00:00Z\",\"actor_app\":\"system\",\"event\":{\"event\":\"genesis\",\"chain_id\":\"legacy-fixture-chain\",\"validator_id\":\"validator-test\",\"validator_public_key\":\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"}}]}\n",
-                "{\"index\":1,\"chain_id\":\"legacy-fixture-chain\",\"ts\":\"2026-01-02T00:00:00Z\",\"previous_hash\":\"e694e6d6b13b81798bc026991c1ad40f68b776a86a61fa4f96893696fbb610d4\",\"transactions_hash\":\"5ffa4bf13fe796a53a0e1d50f19666e7162695d79ae8738674661f52f84ef9b0\",\"state_hash\":\"15933dad83d619be545b340cc3a13588c52c02a4e21477a3d25739040fc7d10a\",\"validator_id\":\"validator-test\",\"validator_public_key\":\"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\",\"signature_hex\":\"a4b3301d705626d9dbcf28c34c4ea2cf06944957f67d23b35c9a3f21c1e5646100ceb48613e31c35d26f88d029e31c706c29e4db0d162156696849f197b07e06\",\"hash\":\"1a50d240b68f7cc8e087c8c1d6db9f5685cd1cbf2adb1d3d58ea8552071ffd5e\",\"transactions\":[{\"tx_id\":\"11111111111111111111111111111111\",\"request_id\":null,\"ts\":\"2026-01-02T00:00:00Z\",\"actor_app\":\"aarnn\",\"event\":{\"event\":\"identity_upsert\",\"request_id\":null,\"user_id\":\"test-user\",\"role\":\"user\",\"email\":null,\"provider\":\"local\",\"subject\":null,\"meta\":{\"source\":\"signup\"}}}]}\n"
-            ),
+        let runtime = ChainRuntime::load(settings.clone()).unwrap();
+        let stored = stored_blocks().remove(1);
+        let block = runtime
+            .seal_block(
+                1,
+                runtime.blocks[0].hash.clone(),
+                stored.state_hash,
+                stored.transactions,
+            )
+            .unwrap();
+        append_block(&runtime.blocks_path, &block).unwrap();
+    }
+
+    #[test]
+    fn stored_blocks_still_verify() {
+        let blocks = stored_blocks();
+        let public_key: [u8; 32] = hex::decode(&blocks[0].validator_public_key)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let public_key = VerifyingKey::from_bytes(&public_key).unwrap();
+        verify_block(&blocks[0], None, "legacy-fixture-chain", &public_key).unwrap();
+        verify_block(
+            &blocks[1],
+            Some(&blocks[0].hash),
+            "legacy-fixture-chain",
+            &public_key,
         )
         .unwrap();
     }
